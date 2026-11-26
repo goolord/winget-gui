@@ -134,7 +134,7 @@ script env r = do
   hold r 0.9
   st <- readState env
   forM_ (listToMaybe (V.toList (visiblePackages st "" FilterAll Nothing SortSize True))) $ \p ->
-    moveToText r (== ellipsize 64 (pkgName p)) 0.8
+    moveToText r (T.isPrefixOf (T.take 24 (pkgName p))) 0.8
   click r
   hold r 2.6
   moveTo r (V2 1100 900) 0.5

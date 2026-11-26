@@ -241,7 +241,7 @@ selfTestSteps opts env cache dir = do
     firstMatch <- case V.toList (visiblePackages st "2C-Audio" FilterAll Nothing SortName False) of
       p : _ -> pure p
       [] -> fail "selftest: search matched nothing"
-    click (ellipsize 64 (pkgName firstMatch))
+    clickPrefixed (T.take 24 (pkgName firstMatch))
     expect "Product codes"
     shot "03-details"
     press KeyEscape

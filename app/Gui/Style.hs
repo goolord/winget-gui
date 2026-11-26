@@ -354,7 +354,7 @@ sizeCell width txt share =
                   barY = fromIntegral (round (mid + 12) :: Int)
                   -- A sliver for the smallest apps, so every known size shows.
                   filled = max 3 (min 1 share * (x1 - x0))
-              drawText (V2 x1 (mid - 5)) AlignEnd AlignMiddle txt (palText palette)
+              drawTextWith defaultTextFont {textFontTabular = True} (V2 x1 (mid - 5)) AlignEnd AlignMiddle txt (palText palette)
               drawRoundedRect (Rect x0 barY (x1 - x0) 4) 2 (palTrack palette)
               drawRoundedRect (Rect (x1 - filled) barY filled 4) 2 (palAccent palette)
         }

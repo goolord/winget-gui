@@ -27,7 +27,6 @@ module Gui.State
   , visiblePackages
   , filterLabel
   , formatSize
-  , ellipsize
   , tshow
   )
 where
@@ -344,11 +343,6 @@ formatSize bytes
     kb = 1024
     mb = 1024 * kb
     gb = 1024 * mb
-
-ellipsize :: Int -> Text -> Text
-ellipsize n t
-  | T.length t > n = T.stripEnd (T.take (n - 1) t) <> "…"
-  | otherwise = t
 
 tshow :: Show a => a -> Text
 tshow = T.pack . show

@@ -40,9 +40,6 @@ import WinGet.Bridge
 import WinGet.Queue
 import WinGet.Select
 
-uiIO :: IO a -> NanoUI a
-uiIO = liftIO
-
 --------------------------------------------------------------------------------
 -- Caches kept between frames
 
@@ -187,16 +184,16 @@ data Frame = Frame
 
 prepareFrame :: Env -> ViewCache -> Input -> AppState -> Vars -> NanoUI Frame
 prepareFrame env cache inp st vars = do
-  snap <- uiIO (readSnapshot vars)
-  disks <- uiIO (cached (vcDisks cache) (stRevision st) (diskStats (stPackages st)))
+  snap <- liftIO (readSnapshot vars)
+  disks <- liftIO (cached (vcDisks cache) (stRevision st) (diskStats (stPackages st)))
   -- A chosen disk that no longer has apps (after a refresh) falls back to all.
   let disk = mfilter (\d -> any ((== d) . dsDrive) disks) (snapDiskChoice snap)
       (q, filt, key, desc) = (snapQuery snap, snapKindFilter snap, snapSortKey snap, snapSortDesc snap)
   visible <-
-    uiIO $
+    liftIO $
       cached (vcVisible cache) (ViewKey (stRevision st) q filt disk key desc) $
         visiblePackages st q filt disk key desc
-  listWid <- uiIO (readIORef (vcListWid cache))
+  listWid <- liftIO (readIORef (vcListWid cache))
   metrics <- maybe (pure Nothing) getScrollMetrics listWid
   pure
     Frame
@@ -209,7 +206,7 @@ prepareFrame env cache inp st vars = do
       }
 
 setSelection :: Frame -> (Set Text -> Set Text) -> NanoUI ()
-setSelection Frame {..} f = uiIO (modifyState env (\s -> s {stSelected = f (stSelected s)}))
+setSelection Frame {..} f = liftIO (modifyState env (\s -> s {stSelected = f (stSelected s)}))
 
 -- | Ask the user to confirm an operation.
 askConfirm :: Frame -> OpKind -> [Package] -> NanoUI ()
@@ -218,7 +215,7 @@ askConfirm Frame {vars = Vars {..}} kind pkgs = put pending (Just (PendingBatch 
 -- | Run an action, showing the exception as the notice if it throws.
 attempt :: Frame -> IO a -> NanoUI (Maybe a)
 attempt Frame {vars = Vars {..}} action =
-  uiIO (try action) >>= \case
+  liftIO (try action) >>= \case
     Left (e :: SomeException) -> Nothing <$ put notice (Just (T.pack (displayException e)))
     Right a -> pure (Just a)
 
@@ -229,9 +226,9 @@ appView :: Env -> ViewCache -> NanoUI ()
 appView env cache = do
   inp <- askInput
   wake <- askWake
-  uiIO (writeIORef (envWake env) wake)
+  liftIO (writeIORef (envWake env) wake)
   tuneScrollingOnce cache
-  st <- uiIO (readState env)
+  st <- liftIO (readState env)
   let vars = vcVars cache
   frame <- prepareFrame env cache inp st vars
 
@@ -260,24 +257,29 @@ appView env cache = do
 -- window. Set once: the context keeps it.
 tuneScrollingOnce :: ViewCache -> NanoUI ()
 tuneScrollingOnce cache = do
-  tuned <- uiIO (readIORef (vcTuned cache))
+  tuned <- liftIO (readIORef (vcTuned cache))
   unless tuned $ do
     setScrollTuning defaultScrollTuning {scrollSmoothTime = 0.12}
-    uiIO (writeIORef (vcTuned cache) True)
+    liftIO (writeIORef (vcTuned cache) True)
 
 --------------------------------------------------------------------------------
 -- Header
 
 -- | Title, search, filters, and list actions.
 topBar :: Frame -> NanoUI ()
-topBar Frame {vars = Vars {..}, ..} =
-  rowWith (fillW . padXY 16 12 . gap 10 . alignMiddle . tight) $ do
-    labelWith (tight . alignMiddle . fontSemiBold . fontSize 24 . inkColor palText) "Installed apps"
-    spacer (Fixed 12) Fit
+topBar Frame {vars = Vars {..}, ..} = do
+  winW <- windowWidth
+  let narrow = winW < 1260
+      barLayout
+        | narrow = fillW . padXY 16 10 . gap 10 . lineGap 8 . wrap . itemsCenter . tight
+        | otherwise = fillW . padXY 16 12 . gap 10 . itemsCenter . tight
+  rowWith barLayout $ do
+    labelWith (tight . fontSemiBold . fontSize 24 . inkColor palText) "Installed apps"
+    unless narrow (spacerW 12)
     searchInputConfigured
       defaultSearchInputConfig
         { sicPlaceholder = "Search name, id, or publisher"
-        , sicLayout = tight . fixedW 320
+        , sicLayout = tight . if narrow then fixedW 260 else fixedW 320
         }
       query
     fm <- uiFontMetrics
@@ -291,33 +293,35 @@ topBar Frame {vars = Vars {..}, ..} =
     -- apps shows as all disks, and comes back if they do.
     (_, d) <- withValue diskIx (selectWith (fitted diskOptions) diskOptions)
     when (d /= diskIx) $ put diskChoice (diskAt disks d)
-    flex
+    unless narrow flex
     whenM (actionButton "Select by rule…") (put rulesOpen True)
     -- A listing is already on its way while one is loading.
-    disabledWhen (isJust (stLoading st)) $ do
-      whenM (actionButton "Refresh") (uiIO (refresh env (stHasUpdateInfo st)))
-      whenM (actionButton "Check updates") (uiIO (refresh env True))
+    disabledWhen (isJust (stLoading st)) $ buttonGroup $ do
+      whenM (actionButton "Refresh") (liftIO (refresh env (stHasUpdateInfo st)))
+      whenM (actionButton "Check updates") (liftIO (refresh env True))
 
 -- | Counts, load status, any notice, and what can be done with the selection.
---
--- alignMiddle on the row places the row itself; centring the contents in the
--- 48px band takes one on each child, the way a package row centres its cells.
 statusLine :: Frame -> NanoUI ()
-statusLine frame =
-  rowWith (fillW . fixedH 48 . statusRowPad . padXY 16 0 . gap 12 . alignMiddle . tight) $ do
+statusLine frame = do
+  winW <- windowWidth
+  let narrow = winW < 1180
+      rowLayout
+        | narrow = fillW . statusRowPad . padXY 16 4 . gap 10 . lineGap 6 . wrap . itemsCenter . tight
+        | otherwise = fillW . fixedH 48 . statusRowPad . padXY 16 0 . gap 12 . itemsCenter . tight
+  rowWith rowLayout $ do
     listSummary frame
-    loadStatus frame
+    loadStatus narrow frame
     noticeMessage frame
-    flex
+    unless narrow flex
     selectionActions frame
 
 listSummary :: Frame -> NanoUI ()
 listSummary Frame {..} = do
-  statusLabel (fontMedium . inkColor palText) counts
+  statusLabel (fontMedium . fontTabular . inkColor palText) counts
   unless (shownSize == 0) $
-    statusLabel (inkColor palTextMuted) ("using " <> formatSize shownSize)
+    statusLabel (fontTabular . inkColor palTextMuted) ("using " <> formatSize shownSize)
   when (stHasUpdateInfo st && updates > 0) $
-    statusLabel (inkColor palGreen) (countOf updates "update")
+    statusLabel (fontTabular . inkColor palGreen) (countOf updates "update")
   where
     total = V.length (stPackages st)
     shown = V.length visible
@@ -329,16 +333,16 @@ listSummary Frame {..} = do
 
 -- | A load in progress, or else the last load's error, or else how long the
 -- listing took.
-loadStatus :: Frame -> NanoUI ()
-loadStatus Frame {..}
+loadStatus :: Bool -> Frame -> NanoUI ()
+loadStatus narrow Frame {..}
   | Just msg <- stLoading st = do
-      spinnerWith alignMiddle 16
+      spinnerWith id 16
       statusLabel (inkColor palAccent) msg
   | Just err <- stError st = do
       icon 16 (palRed palette) iconAlert
-      statusLabel (inkColor palRed) (ellipsize 110 err)
-  | V.null (stPackages st) = pure ()
-  | otherwise = statusLabel (inkColor palTextFaint) ("listed in " <> tshow ms <> " ms")
+      statusLabel (maxW 460 . singleLine . ellipsisEnd . inkColor palRed) err
+  | V.null (stPackages st) || narrow = pure ()
+  | otherwise = statusLabel (fontTabular . inkColor palTextFaint) ("listed in " <> tshow ms <> " ms")
   where
     ms = round (stLoadSeconds st * 1000) :: Int
 
@@ -346,7 +350,7 @@ noticeMessage :: Frame -> NanoUI ()
 noticeMessage Frame {vars = Vars {..}, snap = Snapshot {..}} =
   forM_ snapNotice $ \msg -> do
     icon 16 (palYellow palette) iconAlert
-    statusLabel (inkColor palYellow) (ellipsize 80 msg)
+    statusLabel (maxW 420 . singleLine . ellipsisEnd . inkColor palYellow) msg
     styled quiet $ whenM (compactButton "Dismiss") (put notice Nothing)
 
 -- | Select shown, and once anything is selected, clear it or act on it.
@@ -356,8 +360,8 @@ selectionActions frame@Frame {..} = do
     whenM (actionButton "Select shown") (setSelection frame (Set.union visibleIds))
   unless (null selectedPackages) $ do
     styled quiet $ whenM (actionButton "Clear") (setSelection frame (const Set.empty))
-    spacer (Fixed 4) Fit
-    statusLabel (fontSemiBold . inkColor palAccent) (thousands (length selectedPackages) <> " selected" <> selectedSize)
+    spacerW 4
+    statusLabel (fontSemiBold . fontTabular . inkColor palAccent) (thousands (length selectedPackages) <> " selected" <> selectedSize)
     unless (null upgradable) $
       styled success $ whenM (actionButton ("Upgrade " <> thousands (length upgradable))) $
         askConfirm frame OpUpgrade upgradable
@@ -373,8 +377,8 @@ selectionActions frame@Frame {..} = do
 -- its cells stay over their columns.
 columnHeaders :: Frame -> NanoUI ()
 columnHeaders frame@Frame {vars = Vars {..}, snap = Snapshot {..}, ..} =
-  rowWith (fillW . fixedH 46 . gap 10 . alignMiddle . padLR (14 + listInset) (14 + lgRightInset geom) . tight) $ do
-    allShownResp <- checkboxWith' (alignMiddle . tight) "" (constVar allShown)
+  rowWith (fillW . fixedH 46 . gap 10 . itemsCenter . padLR (14 + listInset) (14 + lgRightInset geom) . tight) $ do
+    allShownResp <- checkboxWith' tight "" (constVar allShown)
     when (respClicked allShownResp) $
       setSelection frame (if not allShown then Set.union visibleIds else (`Set.difference` visibleIds))
     sortable SortName (grow . minW 220) HeaderStart "Name"
@@ -382,7 +386,7 @@ columnHeaders frame@Frame {vars = Vars {..}, snap = Snapshot {..}, ..} =
     void $ headerCell (fixedW versionW) HeaderStart "Version" Nothing False
     sortable SortSize (fixedW sizeColW) HeaderEnd "Size"
     sortable SortDate (fixedW dateW) HeaderStart "Installed"
-    spacer (Fixed actionW) Fit
+    spacerW actionW
   where
     allShown = not (V.null visible) && Set.isSubsetOf visibleIds (stSelected st)
     -- Clicking the sorted column flips its direction. Another column starts
@@ -493,7 +497,7 @@ packageList frame@Frame {..} = do
         then [] <$ emptyList frame
         else listRows frame
   let wid = respId listResp
-  uiIO (writeIORef (vcListWid cache) (Just wid))
+  liftIO (writeIORef (vcListWid cache) (Just wid))
   -- A notch moves the list by exactly one row, so rows always sit at the
   -- same place in the viewport rather than half-cut. Rows are 54px, close
   -- enough to the 60px default that this costs no speed. Everything else
@@ -504,19 +508,19 @@ packageList frame@Frame {..} = do
 -- | What the list says with no rows to show.
 emptyList :: Frame -> NanoUI ()
 emptyList Frame {..} =
-  rowWith (fillW . padXY 24 40 . gap 12 . alignMiddle . tight) $
+  rowWith (fillW . padXY 24 40 . gap 12 . itemsCenter . tight) $
     case (stLoading st, V.null (stPackages st)) of
-      (Just msg, True) -> spinnerWith alignMiddle 20 >> message msg
+      (Just msg, True) -> spinnerWith id 20 >> message msg
       (_, True) -> emptyIcon >> message "No apps listed."
       _ -> emptyIcon >> message "No apps match the search or filters."
   where
     emptyIcon = icon 22 (palTextFaint palette) iconBox
-    message = labelWith (tight . alignMiddle . inkColor palTextMuted)
+    message = labelWith (tight . inkColor palTextMuted)
 
 -- | The rows to build, with spacers standing in for the rows above and below.
 listRows :: Frame -> NanoUI [RowAction]
 listRows frame@Frame {..} = do
-  when (lo > 0) $ spacer Fit (Fixed (fromIntegral lo * rowH))
+  when (lo > 0) $ spacerH (fromIntegral lo * rowH)
   actions <- forM [lo .. hi] $ \i -> do
     let p = visible V.! i
         look =
@@ -528,7 +532,7 @@ listRows frame@Frame {..} = do
             , rowBusy = Set.member (pkgId p) busy
             }
     withKey (pkgId p) (packageRow look p)
-  when (hi < n - 1) $ spacer Fit (Fixed (fromIntegral (n - 1 - hi) * rowH))
+  when (hi < n - 1) $ spacerH (fromIntegral (n - 1 - hi) * rowH)
   pure (concat actions)
   where
     n = V.length visible
@@ -561,15 +565,15 @@ data RowLook = RowLook
 packageRow :: RowLook -> Package -> NanoUI [RowAction]
 packageRow RowLook {..} p =
   surface rowFill rowFill 0 (fillW . fixedH rowH . tight) $
-    rowWith (fillW . fixedH rowH . gap 10 . alignMiddle . padXY 14 0 . tight) $ do
-      rowToggled <- checkboxWith' (alignMiddle . tight) "" (constVar rowSelected)
+    rowWith (fillW . fixedH rowH . gap 10 . itemsCenter . padXY 14 0 . tight) $ do
+      rowToggled <- checkboxWith' tight "" (constVar rowSelected)
       nameCell
-      textCell publisherW (ellipsize 24 (pkgPublisher p))
+      textCell publisherW id (pkgPublisher p)
       versionCell
       sizeCell sizeColW (formatSize (pkgSize p)) rowShare
-      textCell dateW (pkgDate p)
+      textCell dateW fontTabular (pkgDate p)
       actions <-
-        rowWith (fixedW actionW . gap 4 . alignMiddle . alignEnd . tight) $
+        rowWith (fixedW actionW . gap 4 . itemsCenter . justifyEnd . tight) $
           if rowBusy then queued else buttons
       pure ([RowToggle rowIndex (not rowSelected) | respClicked rowToggled] <> actions)
   where
@@ -582,22 +586,20 @@ packageRow RowLook {..} p =
     -- The name and id fill the cell and end in an ellipsis where the cell is
     -- too narrow for them, rather than running into the publisher column.
     nameCell =
-      columnWith (grow . minW 220 . gap 3 . alignMiddle . nameBlockNudge . cellPad . tight) $ do
-        nameLine (tight . fontMedium . inkColor palText) (ellipsize 64 (pkgName p))
-        nameLine (tight . fontSize 14 . inkColor (if rowSelected then palTextMuted else palTextFaint)) (ellipsize 72 (pkgId p))
-    -- In a row, a label too narrow for its text cuts it off rather than wrapping.
-    nameLine f = rowWith (fillW . tight) . labelWith (fillW . f)
-    textCell width text =
-      rowWith (fixedW width . alignMiddle . cellPad . tight) $
-        labelWith (tight . inkColor palTextMuted) text
+      columnWith (grow . minW 220 . gap 3 . nameBlockNudge . cellPad . tight) $ do
+        labelWith (fillW . singleLine . ellipsisEnd . tight . fontMedium . inkColor palText) (pkgName p)
+        labelWith (fillW . singleLine . ellipsisEnd . tight . fontSize 14 . inkColor (if rowSelected then palTextMuted else palTextFaint)) (pkgId p)
+    textCell width style text =
+      rowWith (fixedW width . itemsCenter . cellPad . tight) $
+        labelWith (fillW . singleLine . ellipsisEnd . tight . style . inkColor palTextMuted) text
     versionCell =
-      columnWith (fixedW versionW . gap 3 . alignMiddle . cellPad . tight) $ do
-        labelWith (tight . fontSize 15 . inkColor palTextMuted) (ellipsize 18 (displayVersion p))
+      columnWith (fixedW versionW . gap 3 . cellPad . tight) $ do
+        labelWith (fillW . singleLine . ellipsisEnd . fontTabular . tight . fontSize 15 . inkColor palTextMuted) (displayVersion p)
         when (hasUpdate p) $
-          labelWith (tight . fontSize 14 . inkColor palGreen) ("↑ " <> ellipsize 16 (pkgAvailable p))
+          labelWith (fillW . singleLine . ellipsisEnd . fontTabular . tight . fontSize 14 . inkColor palGreen) ("↑ " <> pkgAvailable p)
     queued = do
-      spinnerWith alignMiddle 16
-      labelWith (tight . alignMiddle . inkColor palTextMuted) "Queued"
+      spinnerWith id 16
+      labelWith (tight . inkColor palTextMuted) "Queued"
       pure []
     -- Filled, so a row's actions are easy to find on the stripes. An upgrade
     -- carries a wash of green as well as green text.
@@ -638,14 +640,14 @@ queuePanel :: Frame -> NanoUI ()
 queuePanel frame@Frame {..} =
   surface (palSurface palette) (palSurface palette) 0 (fillW . fixedH 260 . tight) $
     columnWith (fillW . fillH . padXY 16 10 . gap 8 . tight) $ do
-      rowWith (fillW . fixedH 34 . gap 10 . alignMiddle . tight) $ do
-        labelWith (tight . alignMiddle . fontSemiBold . inkColor palText) "Queue"
-        labelWith (tight . alignMiddle . inkColor palTextMuted) (tshow finished <> " of " <> tshow (V.length jobs) <> " finished")
-        when (failed > 0) $ labelWith (tight . alignMiddle . inkColor palRed) (tshow failed <> " failed")
+      rowWith (fillW . fixedH 34 . gap 10 . itemsCenter . tight) $ do
+        labelWith (tight . fontSemiBold . inkColor palText) "Queue"
+        labelWith (tight . fontTabular . inkColor palTextMuted) (tshow finished <> " of " <> tshow (V.length jobs) <> " finished")
+        when (failed > 0) $ labelWith (tight . fontTabular . inkColor palRed) (tshow failed <> " failed")
         flex
-        when (finished > 0) $ styled quiet $ whenM (actionButton "Clear finished") (uiIO (clearFinished env))
-        when (failed > 0) $ whenM (actionButton "Retry failed") (uiIO (retryFailed env))
-        when (stActiveBatches st > 0) $ styled destructive $ whenM (actionButton "Stop all") (uiIO (stopBatches env))
+        when (finished > 0) $ styled quiet $ whenM (actionButton "Clear finished") (liftIO (clearFinished env))
+        when (failed > 0) $ whenM (actionButton "Retry failed") (liftIO (retryFailed env))
+        when (stActiveBatches st > 0) $ styled destructive $ whenM (actionButton "Stop all") (liftIO (stopBatches env))
       progressBarWith fillW 4 (realToFrac overall)
       scrollWith (fillW . fillH) $ columnWith (fillW . gap 0 . tight) $
         V.forM_ jobs $ \jv -> withKey (jobToken (jvJob jv)) (jobRow frame jv)
@@ -659,31 +661,31 @@ queuePanel frame@Frame {..} =
 
 jobRow :: Frame -> JobView -> NanoUI ()
 jobRow Frame {..} JobView {jvJob = job, jvStatus = status} =
-  rowWith (fillW . fixedH 36 . gap 10 . alignMiddle . tight) $ do
+  rowWith (fillW . fixedH 36 . gap 10 . itemsCenter . tight) $ do
     -- An inset from the list's edges. A spacer, since nano-ui fills a
     -- container padded 8px or more with the panel colour.
-    spacer (Fixed 2) Fit
+    spacerW 2
     -- Every status leads with a mark in the same 20px slot, so the names
     -- after it line up.
-    rowWith (fixedW 20 . alignMiddle . tight) (jobMark status)
-    labelWith (tight . fixedW 90 . alignMiddle . inkColor palTextFaint) (opVerb (jobKind job))
-    labelWith (tight . fixedW 330 . alignMiddle . inkColor palText) (ellipsize 36 (pkgName (jobPackage job)))
+    rowWith (fixedW 20 . itemsCenter . justifyCenter . tight) (jobMark status)
+    labelWith (tight . fixedW 90 . inkColor palTextFaint) (opVerb (jobKind job))
+    labelWith (tight . fixedW 310 . singleLine . ellipsisEnd . inkColor palText) (pkgName (jobPackage job))
     -- Status grows; the action button keeps its own column so Skip and
     -- Cancel line up across rows.
-    rowWith (grow . gap 10 . alignMiddle . tight) (jobProgress skipped status)
-    rowWith (fixedW 96 . alignMiddle . tight) $ styled quiet $ case status of
+    rowWith (grow . minW 0 . gap 10 . itemsCenter . tight) (jobProgress skipped status)
+    rowWith (fixedW 96 . itemsCenter . justifyEnd . tight) $ styled quiet $ case status of
       JobPending -> whenM (compactButton "Skip") cancel
       JobRunning {} -> whenM (compactButton "Cancel") cancel
       _ -> pure ()
-    spacer (Fixed 2) Fit
+    spacerW 2
   where
     skipped = Set.member (jobToken job) (stSkipped st)
-    cancel = uiIO (cancelJob env job)
+    cancel = liftIO (cancelJob env job)
 
 jobMark :: JobStatus -> NanoUI ()
 jobMark = \case
   JobPending -> pure ()
-  JobRunning {} -> spinnerWith alignMiddle 16
+  JobRunning {} -> spinnerWith id 16
   JobSucceeded _ -> icon 20 (palGreen palette) iconCheck
   JobFailed _ -> icon 20 (palRed palette) iconCross
   JobCancelled -> icon 20 (palTextFaint palette) iconCross
@@ -694,17 +696,18 @@ jobProgress :: Bool -> JobStatus -> NanoUI ()
 jobProgress skipped = \case
   JobPending -> note palTextMuted (if skipped then "Skipping" else "Waiting")
   JobRunning state frac -> do
-    progressBarWith (fixedW 180 . alignMiddle) 4 (realToFrac frac)
-    note palTextMuted $ case state of
+    progressBarWith (fixedW 180) 4 (realToFrac frac)
+    labelWith (tight . fontTabular . inkColor palTextMuted) $ case state of
       StateQueued -> "Starting"
       StateRunning -> tshow (round (frac * 100) :: Int) <> "%"
       StatePost -> "Finishing"
       StateFinished -> "Done"
-  JobSucceeded msg -> note palGreen msg
-  JobFailed msg -> note palRed (ellipsize 120 msg)
+  JobSucceeded msg -> clippedNote palGreen msg
+  JobFailed msg -> clippedNote palRed msg
   JobCancelled -> note palTextMuted "Cancelled"
   where
-    note colour = labelWith (tight . alignMiddle . inkColor colour)
+    note colour = labelWith (tight . inkColor colour)
+    clippedNote colour = labelWith (fillW . singleLine . ellipsisEnd . tight . inkColor colour)
 
 -- | How far through a job is, from 0 to 1.
 jobFraction :: JobStatus -> Double
@@ -742,7 +745,7 @@ dialogBody = padAll 0
 -- nano-ui fills padded containers. Fixed sizes in dialogs are multiples of 4,
 -- so they land on whole device pixels at every 25% display scale.
 inset :: NanoUI ()
-inset = spacer (Fixed 16) Fit
+inset = spacerW 16
 
 -- Details ---------------------------------------------------------------------
 
@@ -764,8 +767,8 @@ detailsBody :: Package -> NanoUI (Maybe DetailAction)
 detailsBody p = columnWith (gap 12 . minW 720 . dialogBody) $ do
   section "App" $ do
     field "Id" (pkgId p)
-    field "Version" (orDash (pkgVersion p))
-    when (hasUpdate p) $ field "Available" (pkgAvailable p)
+    numField "Version" (orDash (pkgVersion p))
+    when (hasUpdate p) $ numField "Available" (pkgAvailable p)
     field "Publisher" (orDash (pkgPublisher p))
     field "Source" (orDash (pkgSource p))
     field "Kind" (kindLabel (pkgKind p))
@@ -774,16 +777,16 @@ detailsBody p = columnWith (gap 12 . minW 720 . dialogBody) $ do
     field "Architecture" (orDash (pkgArch p))
   section "Storage" $ do
     field "Disk" (if T.null (pkgDrive p) then "Unknown" else pkgDrive p)
-    field "Size" (orDash (formatSize (pkgSize p)))
-    field "Installed" (orDash (pkgDate p))
+    numField "Size" (orDash (formatSize (pkgSize p)))
+    numField "Installed" (orDash (pkgDate p))
     fieldRow "Location" $
-      selectableTextWith (tight . alignMiddle . fontMono . inkColor palText) (orDash (pkgLocation p))
+      selectableTextWith (fillW . tight . fontMono . inkColor palText) (orDash (pkgLocation p))
   section "Uninstall" $ do
-    fieldRow "Support" $ rowWith (gap 8 . alignMiddle . tight) (uninstallSupport (pkgUninstall p))
+    fieldRow "Support" $ rowWith (gap 8 . itemsCenter . tight) (uninstallSupport (pkgUninstall p))
     field "Product codes" (joined (pkgProductCodes p))
     field "Package family" (joined (pkgFamilies p))
   separator
-  rowWith (fillW . gap 8 . alignMiddle . tight) $ do
+  rowWith (fillW . gap 8 . itemsCenter . tight) $ do
     (copy, open) <- styled quiet $
       (,) <$> actionButton "Copy id" <*> disabledWhen (T.null (pkgLocation p)) (actionButton "Open location")
     flex
@@ -797,16 +800,17 @@ detailsBody p = columnWith (gap 12 . minW 720 . dialogBody) $ do
       labelWith (tight . fontSize 15 . fontSemiBold . inkColor palTextFaint) title
       surface (palBackground palette) (palSeparator palette) 8 (fillW . tight) $
         columnWith (fillW . gap 0 . tight) $ do
-          spacer Fit (Fixed 4)
+          spacerH 4
           void fields
-          spacer Fit (Fixed 4)
+          spacerH 4
     fieldRow :: Text -> NanoUI () -> NanoUI ()
-    fieldRow title content = rowWith (fillW . fixedH 32 . gap 0 . alignMiddle . tight) $ do
+    fieldRow title content = rowWith (fillW . fixedH 32 . gap 0 . itemsCenter . tight) $ do
       inset
-      labelWith (tight . fixedW 150 . alignMiddle . inkColor palTextMuted) title
+      labelWith (tight . fixedW 150 . inkColor palTextMuted) title
       content
       inset
-    field title value = fieldRow title $ labelWith (tight . alignMiddle . inkColor palText) (ellipsize 58 value)
+    field title value = fieldRow title $ labelWith (fillW . singleLine . ellipsisEnd . tight . inkColor palText) value
+    numField title value = fieldRow title $ labelWith (fillW . singleLine . ellipsisEnd . fontTabular . tight . inkColor palText) value
 
 kindLabel :: PackageKind -> Text
 kindLabel = \case
@@ -818,13 +822,13 @@ uninstallSupport :: UninstallInfo -> NanoUI ()
 uninstallSupport = \case
   HasSilentUninstall -> do
     icon 20 (palGreen palette) iconCheck
-    labelWith (tight . alignMiddle . inkColor palText) "Silent uninstall supported"
+    labelWith (tight . inkColor palText) "Silent uninstall supported"
   HasUninstall -> do
     icon 20 (palTextMuted palette) iconCheck
-    labelWith (tight . alignMiddle . inkColor palText) "Uninstaller registered"
+    labelWith (tight . inkColor palText) "Uninstaller registered"
   NoUninstall -> do
     icon 16 (palYellow palette) iconAlert
-    labelWith (tight . alignMiddle . inkColor palYellow) "No uninstall command registered"
+    labelWith (tight . inkColor palYellow) "No uninstall command registered"
 
 -- Confirmation ----------------------------------------------------------------
 
@@ -850,7 +854,7 @@ confirmDialog frame@Frame {vars = Vars {..}, snap = Snapshot {..}, ..} = do
   forM_ chosen $ \(batch, choice) -> do
     case choice of
       ConfirmCancel -> pure ()
-      ConfirmRun -> uiIO (startBatch env (pbKind batch) flags workers (pbPackages batch))
+      ConfirmRun -> liftIO (startBatch env (pbKind batch) flags workers (pbPackages batch))
     put pending Nothing
   where
     flags =
@@ -885,8 +889,7 @@ confirmBody Frame {vars = Vars {..}} batch =
       when upgrading $ optionRow "" $
         checkbox "Accept package license agreements" acceptAgreements
     separator
-    rowWith (fillW . gap 8 . alignMiddle . tight) $ do
-      flex
+    rowWith (fillW . gap 8 . itemsCenter . justifyEnd . tight) $ do
       cancel <- styled quiet (actionButton "Cancel")
       run <- styled (if upgrading then success else destructive) (actionButton (batchTitle batch))
       pure (firstChosen [(cancel, ConfirmCancel), (run, ConfirmRun)])
@@ -895,8 +898,8 @@ confirmBody Frame {vars = Vars {..}} batch =
     upgrading = pbKind batch == OpUpgrade
     missingUninstaller = length (filter ((== NoUninstall) . pkgUninstall) pkgs)
     emphasised = inlineWith (fontSemiBold . inkColor palText)
-    optionRow title control = rowWith (fillW . gap 16 . alignMiddle . tight) $ do
-      labelWith (tight . fixedW 130 . alignMiddle . inkColor palTextMuted) title
+    optionRow title control = rowWith (fillW . gap 16 . itemsCenter . tight) $ do
+      labelWith (tight . fixedW 130 . inkColor palTextMuted) title
       control
 
 -- | The apps a batch acts on. Only a long list scrolls (about six and a half
@@ -907,30 +910,26 @@ batchApps pkgs =
     if length pkgs > 6 then scrollWith (fillW . fixedH 244 . tight) appRows else appRows
   where
     appRows = columnWith (fillW . gap 0 . tight) $ do
-      spacer Fit (Fixed 8)
+      spacerH 8
       forM_ (zip [0 :: Int ..] pkgs) $ \(i, p) ->
-        withKey i $ rowWith (fillW . fixedH 36 . gap 0 . alignMiddle . tight) $ do
+        withKey i $ rowWith (fillW . fixedH 36 . gap 0 . itemsCenter . tight) $ do
           inset
-          labelWith (tight . alignMiddle . inkColor palText) (ellipsize 46 (pkgName p))
-          flex
-          spacer (Fixed 16) Fit
-          labelWith (tight . alignMiddle . fontSize 15 . inkColor palTextMuted) (ellipsize 22 (displayVersion p))
+          labelWith (fillW . singleLine . ellipsisEnd . tight . inkColor palText) (pkgName p)
+          spacerW 16
+          labelWith (maxW 180 . singleLine . ellipsisEnd . fontTabular . tight . fontSize 15 . inkColor palTextMuted) (displayVersion p)
           inset
-      spacer Fit (Fixed 8)
+      spacerH 8
 
 -- | A warning that some apps in an uninstall have no uninstall command.
 uninstallWarning :: Int -> NanoUI ()
 uninstallWarning k =
-  surface (yellowWash 0.08) (yellowWash 0.35) 8 (fillW . tight) $
-    rowWith (fillW . fixedH 44 . gap 12 . alignMiddle . tight) $ do
-      spacer (Fixed 4) Fit
+  calloutToneWith Warning (fillW . padXY 12 10) $
+    rowWith (fillW . gap 12 . itemsCenter . tight) $ do
       icon 18 (palYellow palette) iconAlert
-      void . richTextWith (grow . alignMiddle . inkColor palYellow) $
+      void . richTextWith (grow . inkColor palYellow) $
         [ inlineWith fontSemiBold (countOf k "app" <> (if k == 1 then " has" else " have"))
         , " no registered uninstall command and may fail."
         ]
-  where
-    yellowWash = lerpColor (palSurface palette) (palYellow palette)
 
 -- Rule selection --------------------------------------------------------------
 
@@ -964,11 +963,11 @@ rulesBody Frame {vars = Vars {..}} matches =
         ["Lines starting with ", code "#", " are ignored. The same files work with ", code "winget-gui-cli --from", "."]
     textAreaWith (fillW . fixedH 240 . fontMono) rulesText
     separator
-    rowWith (fillW . gap 8 . alignMiddle . tight) $ do
+    rowWith (fillW . gap 8 . itemsCenter . tight) $ do
       (load, save) <- styled quiet $ (,) <$> actionButton "Load file…" <*> actionButton "Save rules…"
       flex
-      labelWith (tight . alignMiddle . inkColor (if noMatches then palTextMuted else palText)) (thousands (V.length matches) <> " installed apps match")
-      spacer (Fixed 8) Fit
+      labelWith (tight . fontTabular . inkColor (if noMatches then palTextMuted else palText)) (thousands (V.length matches) <> " installed apps match")
+      spacerW 8
       -- Nothing to select until a rule matches.
       (add, replace) <- disabledWhen noMatches $
         (,) <$> actionButton "Add to selection" <*> styled primary (actionButton "Select matches")
@@ -986,12 +985,12 @@ askRulesFile Frame {..} purpose = do
   did <- case purpose of
     LoadRules -> askOpenFileDialog defaultFileDialogOptions
     SaveRules -> askSaveFileDialog defaultFileDialogOptions
-  uiIO (writeIORef (vcDialog cache) (Just (purpose, did)))
+  liftIO (writeIORef (vcDialog cache) (Just (purpose, did)))
 
 -- | Load or save the rules once the file dialog has been answered.
 pollRulesFile :: Frame -> NanoUI ()
 pollRulesFile frame@Frame {vars = Vars {..}, snap = Snapshot {..}, ..} = do
-  asked <- uiIO (readIORef (vcDialog cache))
+  asked <- liftIO (readIORef (vcDialog cache))
   forM_ asked $ \(purpose, did) ->
     pollFileDialogUi did >>= \case
       FileDialogPending -> pure ()
@@ -999,7 +998,7 @@ pollRulesFile frame@Frame {vars = Vars {..}, snap = Snapshot {..}, ..} = do
       -- Cancelled, failed, or answered with no file.
       _ -> finish
   where
-    finish = uiIO (writeIORef (vcDialog cache) Nothing)
+    finish = liftIO (writeIORef (vcDialog cache) Nothing)
     useFile LoadRules path = attempt frame (T.readFile path) >>= mapM_ (put rulesText)
     useFile SaveRules path = do
       saved <- attempt frame (T.writeFile path rulesToSave)
@@ -1094,7 +1093,7 @@ inkColor :: (Palette -> Color) -> Layout -> Layout
 inkColor colour = fontColor (colour palette)
 
 statusLabel :: (Layout -> Layout) -> Text -> NanoUI ()
-statusLabel style = labelWith (alignMiddle . tight . style)
+statusLabel style = labelWith (tight . style)
 
 -- | Top padding for the two-line name block. Its line boxes leave more room
 -- under the smaller id line than above the name, so a box-centred block reads
