@@ -30,11 +30,12 @@ import Data.Vector qualified as V
 import GHC.Clock (getMonotonicTime)
 import Gui.State
 import Gui.View (ViewCache, appView, rowH)
-import NanoUI (Color, Input (..), Key (..), Modifiers (..), Rect (..), V2 (..), WindowMode (..), WindowSettings (..))
+import NanoUI (Color, Input (..), Key (..), Rect (..), V2 (..), WindowMode (..), WindowSettings (..))
 import NanoUI.Backend (emptyInput)
 import NanoUI.Backend.Sdl (SdlEnv, SdlOptions (..), saveScreenshot, sdlDrawFrame, withSdl)
+import NanoUI.Shortcut qualified as K
 import NanoUI.Testing (Context, collectOverlayTextSpans, collectTextSpans, newPixelContext, withTheme)
-import NanoUI.Testing.Harness (clickPos, findExact, hasText, keyInp, requireSpan)
+import NanoUI.Testing.Harness (chordInp, clickPos, findExact, hasText, keyInp, requireSpan)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
 import System.IO (hFlush, hPutStrLn, stderr)
 import WinGet.Bridge
@@ -156,7 +157,7 @@ selfTestSteps opts env cache dir = do
     step "ctrl+A with nothing focused"
     -- The other half of the guard below: with no field holding the keyboard,
     -- Ctrl+A still selects everything on screen.
-    frame base {inputChars = "a", inputModifiers = (inputModifiers base) {modCtrl = True}}
+    frame (chordInp (K.ctrl <> K.key 'a') base)
     settle
     selectedAll <- Set.size . stSelected <$> readState env
     unless (selectedAll == V.length (stPackages st0)) $
@@ -216,7 +217,7 @@ selfTestSteps opts env cache dir = do
     step "ctrl+A in the search field"
     -- The field is focused from the step above. Ctrl+A belongs to the text
     -- being edited, so it must not reach the list and select every app.
-    frame base {inputChars = "a", inputModifiers = (inputModifiers base) {modCtrl = True}}
+    frame (chordInp (K.ctrl <> K.key 'a') base)
     settle
     selectedWhileEditing <- Set.size . stSelected <$> readState env
     unless (selectedWhileEditing == 0) $

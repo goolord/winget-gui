@@ -4,8 +4,11 @@ packages: . build/
 source-repository-package
   type: git
   location: https://github.com/goolord/nano-ui
-  tag: 3b006790cd2674698e2306ba25dbcd093304ea80
-  subdir: packages/nano-ui packages/nano-ui-emit packages/nano-ui-sdl
+  tag: de86d86c2972aafbee9af03dbb2fc0fc91ffbc82
+  subdir: packages/nano-ui packages/nano-ui-emit packages/nano-ui-ttf packages/nano-ui-sdl
+
+package nano-ui-ttf
+  flags: +sdl
 
 package nano-ui-sdl
   flags: +sdl

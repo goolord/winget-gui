@@ -30,12 +30,10 @@ import Data.Vector qualified as V
 import Data.Word (Word64)
 import Gui.State
 import Gui.Style
-import NanoUI
+import NanoUI hiding (SortKey, textCell)
 import NanoUI.Backend (ScrollBarSlot (..), scrollBarGutter)
 import NanoUI.Backend.Sdl (FileDialogId, FileDialogResult (..), askOpenFileDialog, askSaveFileDialog, defaultFileDialogOptions, pollFileDialogUi)
-import NanoUI.Internal.Context (Context (..))
-import NanoUI.Internal.Store (anySelectOpen)
-import NanoUI.Testing (askContext, floatingPanelActive, getStore, textFieldActive)
+import NanoUI.Shortcut qualified as K
 
 import System.Process (spawnProcess)
 import WinGet.Bridge
@@ -57,8 +55,6 @@ data ViewCache = ViewCache
   -- ^ A rules file dialog waiting for the user's answer.
   , vcTuned :: !(IORef Bool)
   -- ^ Whether the context has been given this app's scroll tuning yet.
-  , vcPopupOpen :: !(IORef Bool)
-  -- ^ Whether a drop-down or popup was on screen at the end of the last frame.
   }
 
 data DialogPurpose = LoadRules | SaveRules
@@ -87,7 +83,6 @@ newViewCache = do
   vcListWid <- newIORef Nothing
   vcDialog <- newIORef Nothing
   vcTuned <- newIORef False
-  vcPopupOpen <- newIORef False
   pure ViewCache {..}
 
 -- | A value cached under a key, computed again only when the key changes.
@@ -173,7 +168,6 @@ readSnapshot Vars {..} = do
 data Frame = Frame
   { env :: Env
   , cache :: ViewCache
-  , ctx :: Context
   , inp :: Input
   , st :: AppState
   , vars :: Vars
@@ -191,18 +185,19 @@ data Frame = Frame
   , geom :: ListGeometry
   }
 
-prepareFrame :: Env -> ViewCache -> Context -> Input -> AppState -> Vars -> IO Frame
-prepareFrame env cache ctx inp st vars = do
-  snap <- readSnapshot vars
-  disks <- cached (vcDisks cache) (stRevision st) (diskStats (stPackages st))
+prepareFrame :: Env -> ViewCache -> Input -> AppState -> Vars -> NanoUI Frame
+prepareFrame env cache inp st vars = do
+  snap <- uiIO (readSnapshot vars)
+  disks <- uiIO (cached (vcDisks cache) (stRevision st) (diskStats (stPackages st)))
   -- A chosen disk that no longer has apps (after a refresh) falls back to all.
   let disk = mfilter (\d -> any ((== d) . dsDrive) disks) (snapDiskChoice snap)
       (q, filt, key, desc) = (snapQuery snap, snapKindFilter snap, snapSortKey snap, snapSortDesc snap)
   visible <-
-    cached (vcVisible cache) (ViewKey (stRevision st) q filt disk key desc) $
-      visiblePackages st q filt disk key desc
-  listWid <- readIORef (vcListWid cache)
-  metrics <- maybe (pure Nothing) (getScrollMetrics ctx) listWid
+    uiIO $
+      cached (vcVisible cache) (ViewKey (stRevision st) q filt disk key desc) $
+        visiblePackages st q filt disk key desc
+  listWid <- uiIO (readIORef (vcListWid cache))
+  metrics <- maybe (pure Nothing) getScrollMetrics listWid
   pure
     Frame
       { visibleIds = Set.fromList (V.toList (V.map pkgId visible))
@@ -232,15 +227,13 @@ attempt Frame {vars = Vars {..}} action =
 
 appView :: Env -> ViewCache -> NanoUI ()
 appView env cache = do
-  ctx <- askContext
   inp <- askInput
   wake <- askWake
-  uiIO $ do
-    writeIORef (envWake env) wake
-    tuneScrollingOnce ctx cache
+  uiIO (writeIORef (envWake env) wake)
+  tuneScrollingOnce cache
   st <- uiIO (readState env)
   let vars = vcVars cache
-  frame <- uiIO (prepareFrame env cache ctx inp st vars)
+  frame <- prepareFrame env cache inp st vars
 
   columnWith (fillW . fillH . gap 0 . tight) $ do
     surface (palSurface palette) (palSurface palette) 0 (fillW . tight) $
@@ -265,12 +258,12 @@ appView env cache = do
 
 -- | Scrolling glides onto its target instead of jumping, everywhere in the
 -- window. Set once: the context keeps it.
-tuneScrollingOnce :: Context -> ViewCache -> IO ()
-tuneScrollingOnce ctx cache = do
-  tuned <- readIORef (vcTuned cache)
+tuneScrollingOnce :: ViewCache -> NanoUI ()
+tuneScrollingOnce cache = do
+  tuned <- uiIO (readIORef (vcTuned cache))
   unless tuned $ do
-    setScrollTuning ctx defaultScrollTuning {scrollSmoothTime = 0.12}
-    writeIORef (vcTuned cache) True
+    setScrollTuning defaultScrollTuning {scrollSmoothTime = 0.12}
+    uiIO (writeIORef (vcTuned cache) True)
 
 --------------------------------------------------------------------------------
 -- Header
@@ -278,13 +271,13 @@ tuneScrollingOnce ctx cache = do
 -- | Title, search, filters, and list actions.
 topBar :: Frame -> NanoUI ()
 topBar Frame {vars = Vars {..}, ..} =
-  rowWith (fillW . padXY 16 12 . gap 10 . alignMid . tight) $ do
-    labelWith (tight . alignMid . fontSemiBold . fontSize 24 . inkColor palText) "Installed apps"
+  rowWith (fillW . padXY 16 12 . gap 10 . alignMiddle . tight) $ do
+    labelWith (tight . alignMiddle . fontSemiBold . fontSize 24 . inkColor palText) "Installed apps"
     spacer (Fixed 12) Fit
     searchInputConfigured
       defaultSearchInputConfig
         { sicPlaceholder = "Search name, id, or publisher"
-        , sicLayout = (tight . fixedW 320) defaultLayout
+        , sicLayout = tight . fixedW 320
         }
       query
     fm <- uiFontMetrics
@@ -307,11 +300,11 @@ topBar Frame {vars = Vars {..}, ..} =
 
 -- | Counts, load status, any notice, and what can be done with the selection.
 --
--- alignMid on the row places the row itself; centring the contents in the
+-- alignMiddle on the row places the row itself; centring the contents in the
 -- 48px band takes one on each child, the way a package row centres its cells.
 statusLine :: Frame -> NanoUI ()
 statusLine frame =
-  rowWith (fillW . fixedH 48 . statusRowPad . padXY 16 0 . gap 12 . alignMid . tight) $ do
+  rowWith (fillW . fixedH 48 . statusRowPad . padXY 16 0 . gap 12 . alignMiddle . tight) $ do
     listSummary frame
     loadStatus frame
     noticeMessage frame
@@ -339,7 +332,7 @@ listSummary Frame {..} = do
 loadStatus :: Frame -> NanoUI ()
 loadStatus Frame {..}
   | Just msg <- stLoading st = do
-      spinnerWith alignMid 16
+      spinnerWith alignMiddle 16
       statusLabel (inkColor palAccent) msg
   | Just err <- stError st = do
       icon 16 (palRed palette) iconAlert
@@ -380,8 +373,8 @@ selectionActions frame@Frame {..} = do
 -- its cells stay over their columns.
 columnHeaders :: Frame -> NanoUI ()
 columnHeaders frame@Frame {vars = Vars {..}, snap = Snapshot {..}, ..} =
-  rowWith (fillW . fixedH 46 . gap 10 . alignMid . padLR (14 + listInset) (14 + lgRightInset geom) . tight) $ do
-    allShownResp <- checkboxWith' (alignMid . tight) "" (constVar allShown)
+  rowWith (fillW . fixedH 46 . gap 10 . alignMiddle . padLR (14 + listInset) (14 + lgRightInset geom) . tight) $ do
+    allShownResp <- checkboxWith' (alignMiddle . tight) "" (constVar allShown)
     when (respClicked allShownResp) $
       setSelection frame (if not allShown then Set.union visibleIds else (`Set.difference` visibleIds))
     sortable SortName (grow . minW 220) HeaderStart "Name"
@@ -493,32 +486,32 @@ packageList frame@Frame {..} = do
   -- does not slide away under the first frame of a new search.
   forM_ (lgScroller geom) $ \w ->
     when (abs (lgTop geom - v2Y (lgOffset geom)) > 0.5) $
-      uiIO (scrollTo ctx w (V2 (v2X (lgOffset geom)) (lgTop geom)) ScrollInstant)
-  (wid, actions) <- withKey ("package-list" :: Text) $ scrollArea2D (fillW . fillH) $
+      scrollTo w (V2 (v2X (lgOffset geom)) (lgTop geom)) ScrollInstant
+  (actions, listResp) <- withKey ("package-list" :: Text) $ scroll2DWith' (fillW . fillH) $
     columnWith (fillW . gap 0 . tight) $
       if V.null visible
         then [] <$ emptyList frame
         else listRows frame
-  uiIO $ do
-    writeIORef (vcListWid cache) (Just wid)
-    -- A notch moves the list by exactly one row, so rows always sit at the
-    -- same place in the viewport rather than half-cut. Rows are 54px, close
-    -- enough to the 60px default that this costs no speed. Everything else
-    -- in the window keeps the default step.
-    setScrollStep ctx wid rowH
+  let wid = respId listResp
+  uiIO (writeIORef (vcListWid cache) (Just wid))
+  -- A notch moves the list by exactly one row, so rows always sit at the
+  -- same place in the viewport rather than half-cut. Rows are 54px, close
+  -- enough to the 60px default that this costs no speed. Everything else
+  -- in the window keeps the default step.
+  setScrollStep wid rowH
   pure actions
 
 -- | What the list says with no rows to show.
 emptyList :: Frame -> NanoUI ()
 emptyList Frame {..} =
-  rowWith (fillW . padXY 24 40 . gap 12 . alignMid . tight) $
+  rowWith (fillW . padXY 24 40 . gap 12 . alignMiddle . tight) $
     case (stLoading st, V.null (stPackages st)) of
-      (Just msg, True) -> spinnerWith alignMid 20 >> message msg
+      (Just msg, True) -> spinnerWith alignMiddle 20 >> message msg
       (_, True) -> emptyIcon >> message "No apps listed."
       _ -> emptyIcon >> message "No apps match the search or filters."
   where
     emptyIcon = icon 22 (palTextFaint palette) iconBox
-    message = labelWith (tight . alignMid . inkColor palTextMuted)
+    message = labelWith (tight . alignMiddle . inkColor palTextMuted)
 
 -- | The rows to build, with spacers standing in for the rows above and below.
 listRows :: Frame -> NanoUI [RowAction]
@@ -568,15 +561,15 @@ data RowLook = RowLook
 packageRow :: RowLook -> Package -> NanoUI [RowAction]
 packageRow RowLook {..} p =
   surface rowFill rowFill 0 (fillW . fixedH rowH . tight) $
-    rowWith (fillW . fixedH rowH . gap 10 . alignMid . padXY 14 0 . tight) $ do
-      rowToggled <- checkboxWith' (alignMid . tight) "" (constVar rowSelected)
+    rowWith (fillW . fixedH rowH . gap 10 . alignMiddle . padXY 14 0 . tight) $ do
+      rowToggled <- checkboxWith' (alignMiddle . tight) "" (constVar rowSelected)
       nameCell
       textCell publisherW (ellipsize 24 (pkgPublisher p))
       versionCell
       sizeCell sizeColW (formatSize (pkgSize p)) rowShare
       textCell dateW (pkgDate p)
       actions <-
-        rowWith (fixedW actionW . gap 4 . alignMid . alignEnd . tight) $
+        rowWith (fixedW actionW . gap 4 . alignMiddle . alignEnd . tight) $
           if rowBusy then queued else buttons
       pure ([RowToggle rowIndex (not rowSelected) | respClicked rowToggled] <> actions)
   where
@@ -589,22 +582,22 @@ packageRow RowLook {..} p =
     -- The name and id fill the cell and end in an ellipsis where the cell is
     -- too narrow for them, rather than running into the publisher column.
     nameCell =
-      columnWith (grow . minW 220 . gap 3 . alignMid . nameBlockNudge . cellPad . tight) $ do
+      columnWith (grow . minW 220 . gap 3 . alignMiddle . nameBlockNudge . cellPad . tight) $ do
         nameLine (tight . fontMedium . inkColor palText) (ellipsize 64 (pkgName p))
         nameLine (tight . fontSize 14 . inkColor (if rowSelected then palTextMuted else palTextFaint)) (ellipsize 72 (pkgId p))
     -- In a row, a label too narrow for its text cuts it off rather than wrapping.
     nameLine f = rowWith (fillW . tight) . labelWith (fillW . f)
     textCell width text =
-      rowWith (fixedW width . alignMid . cellPad . tight) $
+      rowWith (fixedW width . alignMiddle . cellPad . tight) $
         labelWith (tight . inkColor palTextMuted) text
     versionCell =
-      columnWith (fixedW versionW . gap 3 . alignMid . cellPad . tight) $ do
+      columnWith (fixedW versionW . gap 3 . alignMiddle . cellPad . tight) $ do
         labelWith (tight . fontSize 15 . inkColor palTextMuted) (ellipsize 18 (displayVersion p))
         when (hasUpdate p) $
           labelWith (tight . fontSize 14 . inkColor palGreen) ("↑ " <> ellipsize 16 (pkgAvailable p))
     queued = do
-      spinnerWith alignMid 16
-      labelWith (tight . alignMid . inkColor palTextMuted) "Queued"
+      spinnerWith alignMiddle 16
+      labelWith (tight . alignMiddle . inkColor palTextMuted) "Queued"
       pure []
     -- Filled, so a row's actions are easy to find on the stripes. An upgrade
     -- carries a wash of green as well as green text.
@@ -617,8 +610,8 @@ packageRow RowLook {..} p =
 -- details.
 trackRowClicks :: Frame -> NanoUI ()
 trackRowClicks frame@Frame {vars = Vars {..}, snap = Snapshot {..}, ..} = do
-  when (inputMousePressed inp) $ put pressedRow underMouse
-  when (inputMouseReleased inp) $ do
+  whenM (mousePressed MouseLeft) $ put pressedRow underMouse
+  whenM (mouseReleased MouseLeft) $ do
     when (isJust underMouse && underMouse == snapPressedRow) $ put details underMouse
     put pressedRow Nothing
   where
@@ -645,10 +638,10 @@ queuePanel :: Frame -> NanoUI ()
 queuePanel frame@Frame {..} =
   surface (palSurface palette) (palSurface palette) 0 (fillW . fixedH 260 . tight) $
     columnWith (fillW . fillH . padXY 16 10 . gap 8 . tight) $ do
-      rowWith (fillW . fixedH 34 . gap 10 . alignMid . tight) $ do
-        labelWith (tight . alignMid . fontSemiBold . inkColor palText) "Queue"
-        labelWith (tight . alignMid . inkColor palTextMuted) (tshow finished <> " of " <> tshow (V.length jobs) <> " finished")
-        when (failed > 0) $ labelWith (tight . alignMid . inkColor palRed) (tshow failed <> " failed")
+      rowWith (fillW . fixedH 34 . gap 10 . alignMiddle . tight) $ do
+        labelWith (tight . alignMiddle . fontSemiBold . inkColor palText) "Queue"
+        labelWith (tight . alignMiddle . inkColor palTextMuted) (tshow finished <> " of " <> tshow (V.length jobs) <> " finished")
+        when (failed > 0) $ labelWith (tight . alignMiddle . inkColor palRed) (tshow failed <> " failed")
         flex
         when (finished > 0) $ styled quiet $ whenM (actionButton "Clear finished") (uiIO (clearFinished env))
         when (failed > 0) $ whenM (actionButton "Retry failed") (uiIO (retryFailed env))
@@ -666,19 +659,19 @@ queuePanel frame@Frame {..} =
 
 jobRow :: Frame -> JobView -> NanoUI ()
 jobRow Frame {..} JobView {jvJob = job, jvStatus = status} =
-  rowWith (fillW . fixedH 36 . gap 10 . alignMid . tight) $ do
+  rowWith (fillW . fixedH 36 . gap 10 . alignMiddle . tight) $ do
     -- An inset from the list's edges. A spacer, since nano-ui fills a
     -- container padded 8px or more with the panel colour.
     spacer (Fixed 2) Fit
     -- Every status leads with a mark in the same 20px slot, so the names
     -- after it line up.
-    rowWith (fixedW 20 . alignMid . tight) (jobMark status)
-    labelWith (tight . fixedW 90 . alignMid . inkColor palTextFaint) (opVerb (jobKind job))
-    labelWith (tight . fixedW 330 . alignMid . inkColor palText) (ellipsize 36 (pkgName (jobPackage job)))
+    rowWith (fixedW 20 . alignMiddle . tight) (jobMark status)
+    labelWith (tight . fixedW 90 . alignMiddle . inkColor palTextFaint) (opVerb (jobKind job))
+    labelWith (tight . fixedW 330 . alignMiddle . inkColor palText) (ellipsize 36 (pkgName (jobPackage job)))
     -- Status grows; the action button keeps its own column so Skip and
     -- Cancel line up across rows.
-    rowWith (grow . gap 10 . alignMid . tight) (jobProgress skipped status)
-    rowWith (fixedW 96 . alignMid . tight) $ styled quiet $ case status of
+    rowWith (grow . gap 10 . alignMiddle . tight) (jobProgress skipped status)
+    rowWith (fixedW 96 . alignMiddle . tight) $ styled quiet $ case status of
       JobPending -> whenM (compactButton "Skip") cancel
       JobRunning {} -> whenM (compactButton "Cancel") cancel
       _ -> pure ()
@@ -690,7 +683,7 @@ jobRow Frame {..} JobView {jvJob = job, jvStatus = status} =
 jobMark :: JobStatus -> NanoUI ()
 jobMark = \case
   JobPending -> pure ()
-  JobRunning {} -> spinnerWith alignMid 16
+  JobRunning {} -> spinnerWith alignMiddle 16
   JobSucceeded _ -> icon 20 (palGreen palette) iconCheck
   JobFailed _ -> icon 20 (palRed palette) iconCross
   JobCancelled -> icon 20 (palTextFaint palette) iconCross
@@ -701,7 +694,7 @@ jobProgress :: Bool -> JobStatus -> NanoUI ()
 jobProgress skipped = \case
   JobPending -> note palTextMuted (if skipped then "Skipping" else "Waiting")
   JobRunning state frac -> do
-    progressBarWith (fixedW 180 . alignMid) 4 (realToFrac frac)
+    progressBarWith (fixedW 180 . alignMiddle) 4 (realToFrac frac)
     note palTextMuted $ case state of
       StateQueued -> "Starting"
       StateRunning -> tshow (round (frac * 100) :: Int) <> "%"
@@ -711,7 +704,7 @@ jobProgress skipped = \case
   JobFailed msg -> note palRed (ellipsize 120 msg)
   JobCancelled -> note palTextMuted "Cancelled"
   where
-    note colour = labelWith (tight . alignMid . inkColor colour)
+    note colour = labelWith (tight . alignMiddle . inkColor colour)
 
 -- | How far through a job is, from 0 to 1.
 jobFraction :: JobStatus -> Double
@@ -733,15 +726,17 @@ isFailed = \case
 -- anything this frame.
 dialogFor :: Maybe s -> (s -> Text) -> NanoUI () -> (s -> NanoUI (Maybe c)) -> NanoUI (Maybe (s, c))
 dialogFor subject title close body = do
-  (resp, chosen) <- modal' (constVar (isJust subject)) (maybe "" title subject) $
-    forM subject $ \s -> fmap (s,) <$> body s
-  when (respClicked resp) close
+  let wasOpen = isJust subject
+  ((resp, chosen), stillOpen) <- withValue wasOpen $ \open ->
+    modal' open (maybe "" title subject) $
+      forM subject $ \s -> fmap (s,) <$> body s
+  when (wasOpen && (not stillOpen || respClicked resp)) close
   pure (join (join chosen))
 
 -- | Layout for a dialog's body. nano-ui pads a modal's body equally on both
 -- sides and keeps its scrollbar out in that padding, so the body adds none.
 dialogBody :: Layout -> Layout
-dialogBody l = l {layoutPadding = Padding 0 0 0 0}
+dialogBody = padAll 0
 
 -- | A gap at the ends of a row in a dialog. Spacers rather than padding:
 -- nano-ui fills padded containers. Fixed sizes in dialogs are multiples of 4,
@@ -782,13 +777,13 @@ detailsBody p = columnWith (gap 12 . minW 720 . dialogBody) $ do
     field "Size" (orDash (formatSize (pkgSize p)))
     field "Installed" (orDash (pkgDate p))
     fieldRow "Location" $
-      selectableTextWith (tight . alignMid . fontMono . inkColor palText) (orDash (pkgLocation p))
+      selectableTextWith (tight . alignMiddle . fontMono . inkColor palText) (orDash (pkgLocation p))
   section "Uninstall" $ do
-    fieldRow "Support" $ rowWith (gap 8 . alignMid . tight) (uninstallSupport (pkgUninstall p))
+    fieldRow "Support" $ rowWith (gap 8 . alignMiddle . tight) (uninstallSupport (pkgUninstall p))
     field "Product codes" (joined (pkgProductCodes p))
     field "Package family" (joined (pkgFamilies p))
   separator
-  rowWith (fillW . gap 8 . alignMid . tight) $ do
+  rowWith (fillW . gap 8 . alignMiddle . tight) $ do
     (copy, open) <- styled quiet $
       (,) <$> actionButton "Copy id" <*> disabledWhen (T.null (pkgLocation p)) (actionButton "Open location")
     flex
@@ -806,12 +801,12 @@ detailsBody p = columnWith (gap 12 . minW 720 . dialogBody) $ do
           void fields
           spacer Fit (Fixed 4)
     fieldRow :: Text -> NanoUI () -> NanoUI ()
-    fieldRow title content = rowWith (fillW . fixedH 32 . gap 0 . alignMid . tight) $ do
+    fieldRow title content = rowWith (fillW . fixedH 32 . gap 0 . alignMiddle . tight) $ do
       inset
-      labelWith (tight . fixedW 150 . alignMid . inkColor palTextMuted) title
+      labelWith (tight . fixedW 150 . alignMiddle . inkColor palTextMuted) title
       content
       inset
-    field title value = fieldRow title $ labelWith (tight . alignMid . inkColor palText) (ellipsize 58 value)
+    field title value = fieldRow title $ labelWith (tight . alignMiddle . inkColor palText) (ellipsize 58 value)
 
 kindLabel :: PackageKind -> Text
 kindLabel = \case
@@ -823,13 +818,13 @@ uninstallSupport :: UninstallInfo -> NanoUI ()
 uninstallSupport = \case
   HasSilentUninstall -> do
     icon 20 (palGreen palette) iconCheck
-    labelWith (tight . alignMid . inkColor palText) "Silent uninstall supported"
+    labelWith (tight . alignMiddle . inkColor palText) "Silent uninstall supported"
   HasUninstall -> do
     icon 20 (palTextMuted palette) iconCheck
-    labelWith (tight . alignMid . inkColor palText) "Uninstaller registered"
+    labelWith (tight . alignMiddle . inkColor palText) "Uninstaller registered"
   NoUninstall -> do
     icon 16 (palYellow palette) iconAlert
-    labelWith (tight . alignMid . inkColor palYellow) "No uninstall command registered"
+    labelWith (tight . alignMiddle . inkColor palYellow) "No uninstall command registered"
 
 -- Confirmation ----------------------------------------------------------------
 
@@ -890,7 +885,7 @@ confirmBody Frame {vars = Vars {..}} batch =
       when upgrading $ optionRow "" $
         checkbox "Accept package license agreements" acceptAgreements
     separator
-    rowWith (fillW . gap 8 . alignMid . tight) $ do
+    rowWith (fillW . gap 8 . alignMiddle . tight) $ do
       flex
       cancel <- styled quiet (actionButton "Cancel")
       run <- styled (if upgrading then success else destructive) (actionButton (batchTitle batch))
@@ -900,8 +895,8 @@ confirmBody Frame {vars = Vars {..}} batch =
     upgrading = pbKind batch == OpUpgrade
     missingUninstaller = length (filter ((== NoUninstall) . pkgUninstall) pkgs)
     emphasised = inlineWith (fontSemiBold . inkColor palText)
-    optionRow title control = rowWith (fillW . gap 16 . alignMid . tight) $ do
-      labelWith (tight . fixedW 130 . alignMid . inkColor palTextMuted) title
+    optionRow title control = rowWith (fillW . gap 16 . alignMiddle . tight) $ do
+      labelWith (tight . fixedW 130 . alignMiddle . inkColor palTextMuted) title
       control
 
 -- | The apps a batch acts on. Only a long list scrolls (about six and a half
@@ -914,12 +909,12 @@ batchApps pkgs =
     appRows = columnWith (fillW . gap 0 . tight) $ do
       spacer Fit (Fixed 8)
       forM_ (zip [0 :: Int ..] pkgs) $ \(i, p) ->
-        withKey i $ rowWith (fillW . fixedH 36 . gap 0 . alignMid . tight) $ do
+        withKey i $ rowWith (fillW . fixedH 36 . gap 0 . alignMiddle . tight) $ do
           inset
-          labelWith (tight . alignMid . inkColor palText) (ellipsize 46 (pkgName p))
+          labelWith (tight . alignMiddle . inkColor palText) (ellipsize 46 (pkgName p))
           flex
           spacer (Fixed 16) Fit
-          labelWith (tight . alignMid . fontSize 15 . inkColor palTextMuted) (ellipsize 22 (displayVersion p))
+          labelWith (tight . alignMiddle . fontSize 15 . inkColor palTextMuted) (ellipsize 22 (displayVersion p))
           inset
       spacer Fit (Fixed 8)
 
@@ -927,10 +922,10 @@ batchApps pkgs =
 uninstallWarning :: Int -> NanoUI ()
 uninstallWarning k =
   surface (yellowWash 0.08) (yellowWash 0.35) 8 (fillW . tight) $
-    rowWith (fillW . fixedH 44 . gap 12 . alignMid . tight) $ do
+    rowWith (fillW . fixedH 44 . gap 12 . alignMiddle . tight) $ do
       spacer (Fixed 4) Fit
       icon 18 (palYellow palette) iconAlert
-      void . richTextWith (grow . alignMid . inkColor palYellow) $
+      void . richTextWith (grow . alignMiddle . inkColor palYellow) $
         [ inlineWith fontSemiBold (countOf k "app" <> (if k == 1 then " has" else " have"))
         , " no registered uninstall command and may fail."
         ]
@@ -969,10 +964,10 @@ rulesBody Frame {vars = Vars {..}} matches =
         ["Lines starting with ", code "#", " are ignored. The same files work with ", code "winget-gui-cli --from", "."]
     textAreaWith (fillW . fixedH 240 . fontMono) rulesText
     separator
-    rowWith (fillW . gap 8 . alignMid . tight) $ do
+    rowWith (fillW . gap 8 . alignMiddle . tight) $ do
       (load, save) <- styled quiet $ (,) <$> actionButton "Load file…" <*> actionButton "Save rules…"
       flex
-      labelWith (tight . alignMid . inkColor (if noMatches then palTextMuted else palText)) (thousands (V.length matches) <> " installed apps match")
+      labelWith (tight . alignMiddle . inkColor (if noMatches then palTextMuted else palText)) (thousands (V.length matches) <> " installed apps match")
       spacer (Fixed 8) Fit
       -- Nothing to select until a rule matches.
       (add, replace) <- disabledWhen noMatches $
@@ -1025,36 +1020,18 @@ pollRulesFile frame@Frame {vars = Vars {..}, snap = Snapshot {..}, ..} = do
 -- reset before the view is built, so asking earlier would always answer "no"
 -- and hand the list every keystroke meant for the search box.
 keyboardShortcuts :: Frame -> NanoUI ()
-keyboardShortcuts frame@Frame {vars = Vars {..}, ..} = do
-  editing <- uiIO (textFieldActive ctx)
-  popupWasOpen <- uiIO (readIORef (vcPopupOpen cache))
-  popupOpen <- uiIO (floatingPanelActive ctx)
-  -- A select's drop-down is not a floating panel: its open flag lives in the
-  -- store, and is still set here because input is resolved after the view.
-  selectOpen <- uiIO (anySelectOpen <$> getStore ctx)
-  uiIO (writeIORef (vcPopupOpen cache) popupOpen)
-
+keyboardShortcuts frame@Frame {..} = do
   -- Ctrl+A and Delete belong to whatever is being edited before they belong
-  -- to the list.
-  let listHasKeys = not editing && not anyModal
-  when (ctrlA && listHasKeys) $
+  -- to the list; 'shortcut' skips focused text fields and open modals.
+  whenM (shortcut (K.ctrl <> K.key 'a')) $
     setSelection frame (Set.union visibleIds)
-  when (pressed KeyDelete && listHasKeys && not (null selectedPackages)) $
-    askConfirm frame OpUninstall selectedPackages
-
-  -- Escape is deliberately not guarded on `editing`. nano-ui's text input
-  -- ignores Escape, so no field consumes it and none gives up focus for it;
-  -- guarding on focus would mean that once the search box had been clicked
-  -- (which is most of the time) Escape could never clear the selection again.
-  let escape
-        | anyModal = put pending Nothing >> put details Nothing >> put rulesOpen False
-        -- A drop-down or popup on screen this frame or the last took it.
-        | selectOpen || popupWasOpen || popupOpen = pure ()
-        | otherwise = setSelection frame (const Set.empty)
-  when (pressed KeyEscape) escape
-  where
-    pressed key = inputKeysElem key (inputKeys inp)
-    ctrlA = modCtrl (inputModifiers inp) && T.any (`T.elem` "aA\x01") (inputChars inp)
+  when (not (null selectedPackages)) $
+    whenM (shortcut (K.key KeyDelete)) $
+      askConfirm frame OpUninstall selectedPackages
+  -- Escape closes any open modal or dropdown first; what remains clears the
+  -- list selection even while the search field holds focus.
+  whenM (shortcut (K.key KeyEscape)) $
+    setSelection frame (const Set.empty)
 
 --------------------------------------------------------------------------------
 -- Small helpers
@@ -1117,14 +1094,14 @@ inkColor :: (Palette -> Color) -> Layout -> Layout
 inkColor colour = fontColor (colour palette)
 
 statusLabel :: (Layout -> Layout) -> Text -> NanoUI ()
-statusLabel style = labelWith (alignMid . tight . style)
+statusLabel style = labelWith (alignMiddle . tight . style)
 
 -- | Top padding for the two-line name block. Its line boxes leave more room
 -- under the smaller id line than above the name, so a box-centred block reads
 -- about 4px high next to single-line cells (measured at the 18px UI font).
 -- Top padding shifts the block's text down by the full amount.
 nameBlockNudge :: Layout -> Layout
-nameBlockNudge layout = layout {layoutPadding = (layoutPadding layout) {padT = 4}}
+nameBlockNudge = padTop 4
 
 -- | The status line's slot. The row above it ends with 12px of padding inside
 -- its own band, while this row has none, so centring in the raw 48px band
@@ -1132,7 +1109,7 @@ nameBlockNudge layout = layout {layoutPadding = (layoutPadding layout) {padT = 4
 -- box edge. Matching that padding at the bottom centres the contents in the
 -- gap that is actually visible, between the row above and the separator below.
 statusRowPad :: Layout -> Layout
-statusRowPad layout = layout {layoutPadding = (layoutPadding layout) {padB = 12}}
+statusRowPad = padBottom 12
 
 -- | Every value of an enumeration's label, in order.
 enumLabels :: (Enum a, Bounded a) => (a -> Text) -> [Text]

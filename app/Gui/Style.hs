@@ -39,7 +39,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
 import NanoUI hiding (FontMetrics)
-import NanoUI.Backend (FontMetrics (..), GlyphQuad (..), ShapedText (..), mix64)
+import NanoUI.Backend (FontMetrics (..), GlyphQuad (..), ShapedText (..), colorToWord32, mix64)
+import NanoUI.Widgets.Custom (CustomWidgetSpec (..), customWidget, defaultCustomWidgetSpec, runCanvasFor)
 
 data Palette = Palette
   { palBackground :: !Color
@@ -107,8 +108,9 @@ palette =
 
 appTheme :: Theme
 appTheme =
-  Theme
+  defaultTheme
     { themeWindow = palBackground p
+    , themePage = Nothing
     , themePanel = style (palSurface p) (palBorder p) (palHover p) (palPressed p) 8
     , -- Dialogs and drop-downs use the panel surface too: nano-ui fills padded
       -- containers with the panel colour, which would otherwise show as a box
@@ -179,7 +181,7 @@ compactButton = sizedButton 24 30
 sizedButton :: Float -> Float -> Text -> NanoUI Bool
 sizedButton sidePad h txt = do
   fm <- uiFontMetrics
-  buttonWith (fixedWH (fromIntegral (ceiling (lineWidth fm txt + sidePad) :: Int)) h . alignMid) txt
+  buttonWith (fixedWH (fromIntegral (ceiling (lineWidth fm txt + sidePad) :: Int)) h . alignMiddle) txt
 
 -- | A list row's action button, in the button style of the enclosing theme
 -- scope (so 'tintedFill' and friends apply), with its label centred on the
@@ -197,7 +199,7 @@ rowButton txt = do
   (resp, ()) <-
     customWidget
       defaultCustomWidgetSpec
-        { widgetLayout = (fixedWH (fromIntegral (ceiling (inkEnd - inkStart + 28) :: Int)) 30 . alignMid) defaultLayout
+        { widgetLayout = fixedWH (fromIntegral (ceiling (inkEnd - inkStart + 28) :: Int)) 30 . alignMiddle
         , widgetContent =
             drawKey txt [styleBg s, styleFg s, styleBorder s, styleHoverBg s, styleActiveBg s] [styleCornerRadius s, styleBorderWidth s]
         , widgetDraw = \dc r -> runCanvasFor dc $ do
@@ -247,7 +249,7 @@ surface bg border radius f =
 
 -- | A one-colour icon, @size@ px square, centred in its row.
 icon :: Float -> Color -> Svg -> NanoUI ()
-icon size color = svgIconWith (fixedWH size size . alignMid . fontColor color)
+icon size color = svgIconWith (fixedWH size size . alignMiddle . fontColor color)
 
 -- Stroked on a 24px grid in currentColor, so one raster serves every tint.
 svg :: ByteString -> Svg
@@ -277,15 +279,15 @@ cellInset :: Float
 cellInset = 8
 
 padLR :: Float -> Float -> Layout -> Layout
-padLR l r layout = layout {layoutPadding = (layoutPadding layout) {padL = l, padR = r}}
+padLR l r = padLeft l . padRight r
 
 -- | Padding that puts a left-aligned cell's content at 'cellInset'.
 cellPad :: Layout -> Layout
-cellPad layout = layout {layoutPadding = (layoutPadding layout) {padL = cellInset}}
+cellPad = padLeft cellInset
 
 -- | Padding that puts a right-aligned cell's content 'cellInset' from its end.
 cellPadEnd :: Layout -> Layout
-cellPadEnd layout = layout {layoutPadding = (layoutPadding layout) {padR = cellInset}}
+cellPadEnd = padRight cellInset
 
 -- | A 'widgetContent' key for a drawing that reads text and colours as well as
 -- numbers. nano-ui skips both the rebuild and the repaint of a custom widget
@@ -314,7 +316,7 @@ headerCell sizing align title sortState sortable = do
   (resp, ()) <-
     customWidget
       defaultCustomWidgetSpec
-        { widgetLayout = (sizing . fixedH 34 . alignMid) defaultLayout
+        { widgetLayout = sizing . fixedH 34 . alignMiddle
         , widgetContent = drawKey title [] flags
         , widgetDraw = \dc r -> runCanvasFor dc $ do
             let hovered = sortable && cdcHovered dc
@@ -342,7 +344,7 @@ sizeCell width txt share =
   void $
     customWidget
       defaultCustomWidgetSpec
-        { widgetLayout = (fixedW width . fillH . alignMid) defaultLayout
+        { widgetLayout = fixedW width . fillH . alignMiddle
         , widgetContent = drawKey txt [] [share]
         , widgetDraw = \dc r -> runCanvasFor dc $
             unless (T.null txt) $ do
